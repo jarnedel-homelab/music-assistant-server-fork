@@ -1869,15 +1869,15 @@ class MusicAssistant:
 
         def _discover_manifest_dirs() -> list[tuple[str, str]]:
             found: list[tuple[str, str]] = []
-            for dir_str in os.listdir(PROVIDERS_PATH):
+            for dir_str in os.listdir(PROVIDERS_PATH):  # noqa: PTH208
                 if dir_str.startswith("."):
                     continue
                 if dir_str.startswith("_") and not self.dev_mode:
                     continue
                 dir_path = os.path.join(PROVIDERS_PATH, dir_str)
-                if not os.path.isdir(dir_path):
+                if not os.path.isdir(dir_path):  # noqa: PTH112
                     continue
-                if os.path.isfile(os.path.join(dir_path, "manifest.json")):
+                if os.path.isfile(os.path.join(dir_path, "manifest.json")):  # noqa: PTH113
                     found.append((dir_str, dir_path))
             return found
 

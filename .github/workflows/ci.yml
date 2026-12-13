@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a master run halfway: it may already have tagged a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Keep urllib3-future from hijacking the urllib3 namespace (see pyproject.toml).
+env:
+  URLLIB3_NO_OVERRIDE: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: App config schema
+        uses: frenck/action-addon-linter@v2.21.2
+        with:
+          path: ./music_assistant_lite
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            requirements_all.txt
+            pyproject.toml
+            .python-version
+
+      - name: Install dependencies
+        # unsafe-best-match: requirements_all.txt adds the PyTorch CPU index next to PyPI.
+        run: uv pip install --system --index-strategy unsafe-best-match ".[test,ml-export]" -r requirements_all.txt
+
+      - name: Ruff
+        run: |
+          ruff check --no-fix .
+          ruff format --check .
+
+      - name: Method order
+        run: python -m scripts.check_method_order
+
+      - name: Mypy (lite modules)
+        run: >-
+          mypy --follow-imports=silent
+          music_assistant/helpers/ml_worker.py
+          music_assistant/helpers/onnx_export.py
+          music_assistant/helpers/_ml_inference_probe.py
+          music_assistant/providers/sonic_analysis/helpers.py
+          music_assistant/providers/sonic_analysis/_worker.py
+          music_assistant/providers/smart_fades/feature_extractor.py
+          music_assistant/providers/smart_fades/_worker.py
+
+      - name: Pytest
+        run: pytest tests -q -n auto -p no:cacheprovider
+
+  image:
+    needs: check
+    uses: jarnedel-homelab/automation/.github/workflows/ha-app.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      slug: music_assistant_lite
+      image: music-assistant-lite
+      context: .
+      dockerfile: music_assistant_lite/Dockerfile
+      platforms: linux/amd64
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    uses: jarnedel-homelab/automation/.github/workflows/release.yml@v1
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+    with:
+      deploy-workflow: deploy.yml
+      app-id: ${{ vars.RELEASE_APP_ID }}
+    secrets:
+      app-key: ${{ secrets.RELEASE_APP_KEY }}

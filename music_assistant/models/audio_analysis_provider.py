@@ -528,6 +528,45 @@ class AudioAnalysisProvider(Provider):
         # join: a cancelled awaiter leaves the thread and its slot held until the work finishes.
         return await join_task(future)
 
+    async def _run_in_worker(self, coro: Any) -> Any:
+        """
+        Run an async ML worker RPC under the analysis concurrency semaphore and playback solo lock.
+
+        Ensures out-of-process ONNX worker calls honor the same concurrency cap and
+        playback-active solo serialization as in-process offloaded work.
+        """
+        controller = getattr(getattr(self.mass, "streams", None), "audio_analysis", None)
+        semaphore = getattr(controller, "analysis_semaphore", None)
+        if not isinstance(semaphore, asyncio.Semaphore):
+            return await coro
+        solo_lock = getattr(controller, "analysis_solo_lock", None)
+        playback_active = getattr(controller, "playback_active", None)
+        take_solo = (
+            isinstance(solo_lock, asyncio.Lock)
+            and callable(playback_active)
+            and bool(playback_active())
+        )
+        try:
+            await semaphore.acquire()
+        except BaseException:
+            # Cancelled waiting for a slot: close the never-started RPC coroutine.
+            coro.close()
+            raise
+        solo_held = False
+        try:
+            if take_solo and isinstance(solo_lock, asyncio.Lock):
+                try:
+                    await solo_lock.acquire()
+                except BaseException:
+                    coro.close()
+                    raise
+                solo_held = True
+            return await coro
+        finally:
+            if solo_held and isinstance(solo_lock, asyncio.Lock):
+                solo_lock.release()
+            semaphore.release()
+
     async def _run_offloaded_timed(
         self, func: Callable[..., _T], /, *args: Any, **kwargs: Any
     ) -> tuple[_T, float]:

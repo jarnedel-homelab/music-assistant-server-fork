@@ -1,0 +1,27 @@
+name: Deploy
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    uses: jarnedel-homelab/automation/.github/workflows/ha-app.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      slug: music_assistant_lite
+      image: music-assistant-lite
+      context: .
+      dockerfile: music_assistant_lite/Dockerfile
+      platforms: linux/amd64
+      version: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      ha-apps-app-id: ${{ vars.HA_APPS_APP_ID }}
+    secrets:
+      ha-apps-app-key: ${{ secrets.HA_APPS_APP_KEY }}

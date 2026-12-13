@@ -1,3 +1,5 @@
+# ruff: noqa: BLE001, D103, PLR0915, PTH113, S110, S603, SIM105, SIM108
+# Dev-only profiling script: blind excepts and subprocess use are intentional.
 """
 Staged memory, native-allocation, and thread profiler for Music Assistant.
 
@@ -167,7 +169,12 @@ def _read_jemalloc_stats() -> dict[str, float] | None:
         # Advance epoch so cached stats refresh
         epoch = ctypes.c_uint64(1)
         epoch_sz = ctypes.c_size_t(ctypes.sizeof(epoch))
-        if mallctl(b"epoch", ctypes.byref(epoch), ctypes.byref(epoch_sz), ctypes.byref(epoch), epoch_sz) != 0:
+        if (
+            mallctl(
+                b"epoch", ctypes.byref(epoch), ctypes.byref(epoch_sz), ctypes.byref(epoch), epoch_sz
+            )
+            != 0
+        ):
             return None
 
         stats: dict[str, float] = {}
@@ -425,9 +432,7 @@ def _print_summary(report: dict[str, Any]) -> None:
         f"\nMemory profile ({meta['allocator']}, python {meta['python']}, "
         f"tracks={meta['tracks']}, sonic={meta['with_sonic']}, smart_fades={meta['with_smart_fades']})"
     )
-    print(
-        f"import={meta['import_secs']}s  boot={meta['boot_secs']}s\n"
-    )
+    print(f"import={meta['import_secs']}s  boot={meta['boot_secs']}s\n")
     header = (
         f"{'Stage':<30} {'RSS':>7} {'Anon':>7} {'File':>7} {'PSS':>7} "
         f"{'VmLib':>7} {'Thr':>4} {'JemAlloc':>9} {'JemRes':>8}"
@@ -487,7 +492,9 @@ def _compare_reports(baseline_path: Path, current: dict[str, Any]) -> int:
         flag = "  <-- REGRESSION" if delta > max(10.0, b_anon * 0.1) else ""
         if flag:
             regressed = True
-        print(f"{stage:<30} {b_anon:9.1f}M {c_anon:9.1f}M {delta:+8.1f}M {b_thr:>3}->{c_thr:<3}{flag}")
+        print(
+            f"{stage:<30} {b_anon:9.1f}M {c_anon:9.1f}M {delta:+8.1f}M {b_thr:>3}->{c_thr:<3}{flag}"
+        )
     return 1 if regressed else 0
 
 
@@ -526,16 +533,30 @@ def _parse_memray_stats(bin_path: Path) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tracks", type=int, default=1000, help="Synthetic tracks to sync (0 to skip)")
+    parser.add_argument(
+        "--tracks", type=int, default=1000, help="Synthetic tracks to sync (0 to skip)"
+    )
     parser.add_argument("--port", type=int, default=8198, help="Loopback webserver port")
-    parser.add_argument("--with-sonic", action="store_true", help="Import torch+librosa to measure ML overhead")
-    parser.add_argument("--with-smart-fades", action="store_true", help="Allow smart_fades builtin provider")
-    parser.add_argument("--no-jemalloc", action="store_true", help="Run with glibc instead of libjemalloc")
-    parser.add_argument("--tracemalloc", action="store_true", help="Enable Python tracemalloc (slower imports)")
+    parser.add_argument(
+        "--with-sonic", action="store_true", help="Import torch+librosa to measure ML overhead"
+    )
+    parser.add_argument(
+        "--with-smart-fades", action="store_true", help="Allow smart_fades builtin provider"
+    )
+    parser.add_argument(
+        "--no-jemalloc", action="store_true", help="Run with glibc instead of libjemalloc"
+    )
+    parser.add_argument(
+        "--tracemalloc", action="store_true", help="Enable Python tracemalloc (slower imports)"
+    )
     parser.add_argument("--memray", action="store_true", help="Wrap run in `memray run --native`")
-    parser.add_argument("--memray-out", type=Path, default=None, help="Path for .bin memray capture")
+    parser.add_argument(
+        "--memray-out", type=Path, default=None, help="Path for .bin memray capture"
+    )
     parser.add_argument("--out", type=Path, default=None, help="Write JSON report to this path")
-    parser.add_argument("--compare", type=Path, default=None, help="Compare against a baseline JSON")
+    parser.add_argument(
+        "--compare", type=Path, default=None, help="Compare against a baseline JSON"
+    )
     parser.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 

@@ -460,7 +460,10 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
     ) -> tuple[Any, Any, list[tuple[str, tuple[str, str]]]]:
         """Load CLAP via the isolated ONNX worker subprocess (or mocked _load_clap in tests)."""
         # Allow unit tests that monkeypatch _load_clap on the instance or class to work seamlessly
-        if "_load_clap" in self.__dict__ or type(self)._load_clap is not SonicAnalysisProvider._load_clap:
+        if (
+            "_load_clap" in self.__dict__
+            or type(self)._load_clap is not SonicAnalysisProvider._load_clap
+        ):
             return await asyncio.to_thread(self._load_clap)
 
         prompt_order: list[tuple[str, tuple[str, str]]] = list(SCALAR_PROMPT_PAIRS.items())
@@ -480,9 +483,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         )
         thread_budget = 2
         if hasattr(self.mass, "streams") and hasattr(self.mass.streams, "audio_analysis"):
-            budget_fn = getattr(
-                self.mass.streams.audio_analysis, "_compute_thread_budget", None
-            )
+            budget_fn = getattr(self.mass.streams.audio_analysis, "_aa_thread_budget", None)
             if callable(budget_fn):
                 try:
                     thread_budget = max(1, int(budget_fn()))
@@ -856,8 +857,8 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         t0 = time.monotonic()
         try:
             if isinstance(model, _OnnxWorkerClapHandle):
-                result: tuple[np.ndarray, np.ndarray] | None = await model.infer_window(
-                    window_audio, source_sr
+                result: tuple[np.ndarray, np.ndarray] | None = await self._run_in_worker(
+                    model.infer_window(window_audio, source_sr)
                 )
             else:
                 result = await self._run_offloaded(

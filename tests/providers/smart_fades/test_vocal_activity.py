@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import math
-from unittest.mock import patch
 
 import numpy as np
 import pytest
-import torch
 
 from music_assistant.providers.smart_fades.vocal_activity import (
     FIRERED_INFERENCE_CONTEXT_FRAMES,
     FIRERED_MAX_INFERENCE_FRAMES,
-    FIRERED_PARAMETER_COUNT,
     FireRedFbank,
     infer_firered_chunk,
     load_firered_components,

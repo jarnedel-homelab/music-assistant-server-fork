@@ -90,7 +90,9 @@ class _NumpySpectralCentroid:
         frames = np.lib.stride_tricks.sliding_window_view(padded, self.n_fft)[:: self.hop_length]
         mag = np.abs(np.fft.rfft(frames * self._window, axis=1)).astype(np.float32)
         denom = mag.sum(axis=1)
-        return np.where(denom > 0, (mag * self._freqs).sum(axis=1) / np.where(denom > 0, denom, 1.0), 0.0).astype(np.float32)
+        return np.where(
+            denom > 0, (mag * self._freqs).sum(axis=1) / np.where(denom > 0, denom, 1.0), 0.0
+        ).astype(np.float32)
 
 
 def _split_piece_np(
@@ -150,6 +152,7 @@ def _aggregate_prediction_np(
         beat[lo:hi] = pchunk["beat"]
         downbeat[lo:hi] = pchunk["downbeat"]
     return beat, downbeat
+
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -316,9 +319,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
         )
         thread_budget = 2
         if hasattr(self.mass, "streams") and hasattr(self.mass.streams, "audio_analysis"):
-            budget_fn = getattr(
-                self.mass.streams.audio_analysis, "_compute_thread_budget", None
-            )
+            budget_fn = getattr(self.mass.streams.audio_analysis, "_aa_thread_budget", None)
             if callable(budget_fn):
                 try:
                     thread_budget = max(1, int(budget_fn()))
@@ -340,9 +341,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
             )
         except MLWorkerError as err:
             await worker.stop()
-            raise SetupFailedError(
-                f"Could not initialize Smart Fades ONNX worker: {err}"
-            ) from err
+            raise SetupFailedError(f"Could not initialize Smart Fades ONNX worker: {err}") from err
 
         firered_cmvn_means, firered_cmvn_inverse_std = load_firered_cmvn()
         self._models = LoadedModels(
@@ -738,9 +737,11 @@ class SmartFadesProvider(AudioAnalysisProvider):
             for chunk, core_offset, core_length in split_firered_features(features):
                 t0 = time.perf_counter()
                 if models.worker is not None:
-                    _, arrays = await models.worker.call(
-                        "firered_chunk",
-                        arrays={"features": np.asarray(chunk, dtype=np.float32)},
+                    _, arrays = await self._run_in_worker(
+                        models.worker.call(
+                            "firered_chunk",
+                            arrays={"features": np.asarray(chunk, dtype=np.float32)},
+                        )
                     )
                     chunk_probabilities = arrays["probabilities"]
                     elapsed = time.perf_counter() - t0
@@ -780,14 +781,24 @@ class SmartFadesProvider(AudioAnalysisProvider):
         models = self._require_models()
         if models.worker is not None:
             pcm_22k = (
-                await self._run_offloaded(soxr.resample, pcm_mono, sample_rate, ANALYSIS_SAMPLE_RATE)
+                await self._run_offloaded(
+                    soxr.resample, pcm_mono, sample_rate, ANALYSIS_SAMPLE_RATE
+                )
                 if sample_rate != ANALYSIS_SAMPLE_RATE
                 else pcm_mono
             )
-            _, arrays = await models.worker.call(
-                "skey_vqt",
-                arrays={"pcm": np.asarray(pcm_22k, dtype=np.float32)},
-            )
+            try:
+                _, arrays = await self._run_in_worker(
+                    models.worker.call(
+                        "skey_vqt",
+                        arrays={"pcm": np.asarray(pcm_22k, dtype=np.float32)},
+                    )
+                )
+            except MLWorkerError as err:
+                raise AudioAnalysisError(
+                    f"S-KEY VQT worker failed: {err}",
+                    retry_at=utc() + MODEL_FAILURE_RETRY_DELAY,
+                ) from err
             data.musical_key_feature_blocks.append(arrays["vqt"])
             return
         await self._run_offloaded(self._compute_musical_key_features, pcm_mono, sample_rate, data)
@@ -815,10 +826,18 @@ class SmartFadesProvider(AudioAnalysisProvider):
         if vqt_features is None or vqt_features.shape[-1] < 128:
             return None, None
         start = time.perf_counter()
-        payload, _ = await worker.call(
-            "skey_chromanet",
-            arrays={"vqt": np.asarray(vqt_features, dtype=np.float32)},
-        )
+        try:
+            payload, _ = await self._run_in_worker(
+                worker.call(
+                    "skey_chromanet",
+                    arrays={"vqt": np.asarray(vqt_features, dtype=np.float32)},
+                )
+            )
+        except MLWorkerError as err:
+            raise AudioAnalysisError(
+                f"S-KEY ChromaNet worker failed: {err}",
+                retry_at=utc() + MODEL_FAILURE_RETRY_DELAY,
+            ) from err
         key_name = SKEY_KEY_MAP[int(payload["key_idx"])]
         parts = key_name.split()
         self.logger.log(
@@ -867,10 +886,18 @@ class SmartFadesProvider(AudioAnalysisProvider):
         for window in windows:
             if models.worker is not None:
                 t0 = time.perf_counter()
-                _, arrays = await models.worker.call(
-                    "beat_window",
-                    arrays={"window": window},
-                )
+                try:
+                    _, arrays = await self._run_in_worker(
+                        models.worker.call(
+                            "beat_window",
+                            arrays={"window": window},
+                        )
+                    )
+                except MLWorkerError as err:
+                    raise AudioAnalysisError(
+                        f"Beat This worker failed: {err}",
+                        retry_at=utc() + MODEL_FAILURE_RETRY_DELAY,
+                    ) from err
                 elapsed = time.perf_counter() - t0
                 prediction: dict[str, Any] = {
                     "beat": arrays["beat"],

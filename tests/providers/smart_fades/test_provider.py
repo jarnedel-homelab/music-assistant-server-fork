@@ -473,7 +473,7 @@ async def test_initialize_models_raises_setup_failed_on_checkpoint_download_erro
     provider: SmartFadesProvider,
 ) -> None:
     """A failed ONNX worker init raises a retryable SetupFailedError naming the cause."""
-    from music_assistant.helpers.ml_worker import MLWorkerError
+    from music_assistant.helpers.ml_worker import MLWorkerError  # noqa: PLC0415
 
     with (
         patch(

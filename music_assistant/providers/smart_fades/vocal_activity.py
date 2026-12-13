@@ -177,9 +177,7 @@ def load_firered_torch_components(
     class _Dfsmn(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.fc1 = nn.Sequential(
-                nn.Linear(FIRERED_MEL_BINS, 256), nn.ReLU(), nn.Dropout(0.05)
-            )
+            self.fc1 = nn.Sequential(nn.Linear(FIRERED_MEL_BINS, 256), nn.ReLU(), nn.Dropout(0.05))
             self.fc2 = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Dropout(0.05))
             self.fsmn1 = _Fsmn()
             self.fsmns = nn.ModuleList([_DfsmnBlock() for _ in range(7)])

@@ -11,8 +11,18 @@ subprocess ensures:
 Framing protocol (stdin/stdout):
   - 4-byte big-endian uint32 ``header_len``
   - ``header_len`` bytes of UTF-8 JSON:
-      ``{"cmd": str, "payload": dict, "arrays": [{"name": str, "dtype": str, "shape": [...], "nbytes": int}]}``
+      ``{"id": int, "cmd": str, "payload": dict, "arrays": [...]}``
   - Raw C-contiguous bytes for each entry in ``arrays``, in order.
+
+Cancellation & crash safety:
+  - Every RPC carries a monotonic request ``id`` verified on the reply.
+  - Any interruption (including ``asyncio.CancelledError``, timeouts, or decode
+    errors) kills the subprocess immediately so a stale reply can never be read
+    by the next caller.
+  - The ``init`` call payload/arrays are remembered and automatically replayed
+    if the worker is transparently respawned after a crash or idle exit.
+  - Worker ``stderr`` is drained continuously into a tiny bounded ring buffer so
+    it can neither deadlock the child nor buffer unbounded RAM in the parent.
 """
 
 from __future__ import annotations
@@ -25,6 +35,7 @@ import os
 import struct
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +50,7 @@ LOGGER = logging.getLogger(__name__)
 
 _HEADER_STRUCT = struct.Struct(">I")
 _MAX_HEADER_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
+_STDERR_RING_LINES = 64
 
 type WorkerHandler = Callable[
     [dict[str, Any], dict[str, npt.NDArray[Any]]],
@@ -83,7 +95,6 @@ def _decode_arrays(
         arr: npt.NDArray[Any] = np.frombuffer(raw, dtype=np.dtype(spec["dtype"])).reshape(
             tuple(spec["shape"])
         )
-        # Copy so callers receive a writable numpy array
         out[spec["name"]] = arr.copy()
     return out
 
@@ -101,20 +112,27 @@ class MLWorkerClient:
         *,
         env_overrides: dict[str, str] | None = None,
         call_timeout: float = 300.0,
+        init_timeout: float = 900.0,
     ) -> None:
         """
         Initialize the worker client.
 
-        :param worker_module: Python module path invoked via ``python -m <worker_module>``.
+        :param worker_module: Python module path invoked via ``python <script>`` or ``-m``.
         :param env_overrides: Extra environment variables (e.g. thread caps, cache paths).
         :param call_timeout: Default per-RPC timeout in seconds.
+        :param init_timeout: Timeout for ``init`` (including one-time ONNX export).
         """
         self._worker_module = worker_module
         self._env_overrides = env_overrides or {}
         self._call_timeout = call_timeout
+        self._init_timeout = init_timeout
         self._proc: asyncio.subprocess.Process | None = None
         self._io_lock = asyncio.Lock()
         self._reap_tasks: set[asyncio.Task[None]] = set()
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_ring: deque[str] = deque(maxlen=_STDERR_RING_LINES)
+        self._req_id = 0
+        self._saved_init: tuple[dict[str, Any], dict[str, npt.NDArray[Any]] | None] | None = None
 
     @property
     def is_running(self) -> bool:
@@ -129,42 +147,7 @@ class MLWorkerClient:
     async def start(self) -> None:
         """Spawn the worker subprocess if it is not already running."""
         async with self._io_lock:
-            await self._ensure_started_locked()
-
-    async def _ensure_started_locked(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            return
-        env = os.environ.copy()
-        # Cap native BLAS/OpenMP pools unless caller overrides them
-        for var in (
-            "OPENBLAS_NUM_THREADS",
-            "OMP_NUM_THREADS",
-            "MKL_NUM_THREADS",
-            "NUMEXPR_NUM_THREADS",
-            "VECLIB_MAXIMUM_THREADS",
-        ):
-            env.setdefault(var, "2")
-        env.update(self._env_overrides)
-
-        # Resolve module to direct script path when possible so the worker does not
-        # execute heavy parent package __init__.py files (e.g. providers/*/__init__.py).
-        worker_cmd = [sys.executable, "-m", self._worker_module]
-        parts = self._worker_module.split(".")
-        if parts[0] == "music_assistant":
-            pkg_root = Path(__file__).resolve().parents[1]
-            candidate = pkg_root.joinpath(*parts[1:]).with_suffix(".py")
-            if candidate.is_file():
-                worker_cmd = [sys.executable, str(candidate)]
-
-        self._proc = await asyncio.create_subprocess_exec(
-            *worker_cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            limit=64 * 1024 * 1024,
-        )
-        LOGGER.debug("Spawned ML worker %s (pid=%s)", self._worker_module, self._proc.pid)
+            await self._ensure_started_locked(replay_init=False)
 
     async def call(
         self,
@@ -175,78 +158,27 @@ class MLWorkerClient:
         timeout: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, npt.NDArray[Any]]]:
         """Send an RPC command to the worker and return ``(payload, arrays)``."""
-        effective_timeout = self._call_timeout if timeout is None else timeout
+        is_init = cmd == "init"
+        effective_timeout = (
+            (self._init_timeout if is_init else self._call_timeout) if timeout is None else timeout
+        )
+        req_payload = payload or {}
         async with self._io_lock:
-            await self._ensure_started_locked()
-            proc = self._proc
-            assert proc is not None
-            assert proc.stdin is not None
-            assert proc.stdout is not None
-
-            header, chunks = _encode_frame({"cmd": cmd, "payload": payload or {}}, arrays)
-            try:
-                proc.stdin.write(header)
-                for chunk in chunks:
-                    proc.stdin.write(chunk)
-                await asyncio.wait_for(proc.stdin.drain(), timeout=effective_timeout)
-
-                len_bytes = await asyncio.wait_for(
-                    proc.stdout.readexactly(_HEADER_STRUCT.size),
-                    timeout=effective_timeout,
+            await self._ensure_started_locked(replay_init=not is_init)
+            result = await self._exchange_locked(
+                cmd,
+                req_payload,
+                arrays,
+                timeout=effective_timeout,
+            )
+            if is_init:
+                saved_arrays = (
+                    {k: np.ascontiguousarray(v).copy() for k, v in arrays.items()}
+                    if arrays
+                    else None
                 )
-                (resp_header_len,) = _HEADER_STRUCT.unpack(len_bytes)
-                if resp_header_len > _MAX_HEADER_BYTES:
-                    raise MLWorkerError(f"Worker header too large: {resp_header_len}")
-                resp_header_bytes = await asyncio.wait_for(
-                    proc.stdout.readexactly(resp_header_len),
-                    timeout=effective_timeout,
-                )
-                resp_meta = json.loads(resp_header_bytes.decode("utf-8"))
-
-                resp_arrays: dict[str, npt.NDArray[Any]] = {}
-                for spec in resp_meta.get("arrays", []):
-                    nbytes = int(spec["nbytes"])
-                    raw = (
-                        await asyncio.wait_for(
-                            proc.stdout.readexactly(nbytes),
-                            timeout=effective_timeout,
-                        )
-                        if nbytes
-                        else b""
-                    )
-                    arr: npt.NDArray[Any] = np.frombuffer(
-                        raw, dtype=np.dtype(spec["dtype"])
-                    ).reshape(tuple(spec["shape"]))
-                    resp_arrays[spec["name"]] = arr.copy()
-            except (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError, TimeoutError) as err:
-                stderr_tail = await self._terminate_and_read_stderr(proc)
-                self._proc = None
-                raise MLWorkerError(
-                    f"ML worker {self._worker_module} failed during '{cmd}': {err}"
-                    + (f" | stderr: {stderr_tail}" if stderr_tail else "")
-                ) from err
-
-            if not resp_meta.get("ok", False):
-                err_msg = resp_meta.get("error", "unknown worker error")
-                raise MLWorkerError(f"ML worker {self._worker_module} '{cmd}' error: {err_msg}")
-
-            return resp_meta.get("payload", {}), resp_arrays
-
-    async def _terminate_and_read_stderr(self, proc: asyncio.subprocess.Process) -> str:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
-        if proc.stderr is not None:
-            with contextlib.suppress(Exception):
-                data = await asyncio.wait_for(proc.stderr.read(4096), timeout=0.5)
-                return data.decode("utf-8", errors="replace").strip()
-        return ""
+                self._saved_init = (dict(req_payload), saved_arrays)
+            return result
 
     async def stop(self) -> None:
         """Gracefully shut down and reap the worker subprocess."""
@@ -257,7 +189,10 @@ class MLWorkerClient:
                 return
             if proc.stdin is not None:
                 with contextlib.suppress(Exception):
-                    header, _ = _encode_frame({"cmd": "shutdown", "payload": {}})
+                    self._req_id += 1
+                    header, _ = _encode_frame(
+                        {"id": self._req_id, "cmd": "shutdown", "payload": {}}
+                    )
                     proc.stdin.write(header)
                     await asyncio.wait_for(proc.stdin.drain(), timeout=1.0)
                     proc.stdin.close()
@@ -273,6 +208,7 @@ class MLWorkerClient:
                         proc.kill()
                     with contextlib.suppress(Exception):
                         await proc.wait()
+            await self._finish_stderr_task(timeout=0.5)
             LOGGER.debug("Stopped ML worker %s (pid=%s)", self._worker_module, proc.pid)
 
     def stop_nowait(self) -> None:
@@ -291,6 +227,9 @@ class MLWorkerClient:
                 proc.stdin.close()
         with contextlib.suppress(ProcessLookupError):
             proc.terminate()
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+        self._stderr_task = None
         try:
             loop = asyncio.get_running_loop()
             reap_task = loop.create_task(self._reap_proc(proc))
@@ -298,6 +237,194 @@ class MLWorkerClient:
             reap_task.add_done_callback(self._reap_tasks.discard)
         except RuntimeError:
             pass
+
+    async def _spawn_process_locked(self) -> asyncio.subprocess.Process:
+        env = os.environ.copy()
+        for var in (
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+        ):
+            env.setdefault(var, "2")
+        env.update(self._env_overrides)
+
+        worker_cmd = [sys.executable, "-m", self._worker_module]
+        parts = self._worker_module.split(".")
+        if parts[0] == "music_assistant":
+            pkg_root = Path(__file__).resolve().parents[1]
+            candidate = pkg_root.joinpath(*parts[1:]).with_suffix(".py")
+            if candidate.is_file():
+                worker_cmd = [sys.executable, str(candidate)]
+
+        self._stderr_ring.clear()
+        proc = await asyncio.create_subprocess_exec(
+            *worker_cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            limit=64 * 1024 * 1024,
+        )
+        self._proc = proc
+        if proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr))
+        LOGGER.debug("Spawned ML worker %s (pid=%s)", self._worker_module, proc.pid)
+        return proc
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Continuously drain worker stderr into a small bounded ring buffer."""
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_ring.append(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            LOGGER.debug("ML worker stderr drain ended: %s", err)
+
+    async def _ensure_started_locked(self, *, replay_init: bool) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            return
+        await self._spawn_process_locked()
+        if replay_init and self._saved_init is not None:
+            init_payload, init_arrays = self._saved_init
+            await self._exchange_locked(
+                "init",
+                init_payload,
+                init_arrays,
+                timeout=self._init_timeout,
+            )
+
+    async def _exchange_locked(
+        self,
+        cmd: str,
+        payload: dict[str, Any],
+        arrays: dict[str, npt.NDArray[Any]] | None,
+        *,
+        timeout: float,
+    ) -> tuple[dict[str, Any], dict[str, npt.NDArray[Any]]]:
+        """Perform one cancel-safe request/response exchange on the active process."""
+        proc = self._proc
+        assert proc is not None
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+
+        self._req_id += 1
+        req_id = self._req_id
+        header, chunks = _encode_frame(
+            {"id": req_id, "cmd": cmd, "payload": payload},
+            arrays,
+        )
+        try:
+            proc.stdin.write(header)
+            for chunk in chunks:
+                proc.stdin.write(chunk)
+            await asyncio.wait_for(proc.stdin.drain(), timeout=timeout)
+
+            len_bytes = await asyncio.wait_for(
+                proc.stdout.readexactly(_HEADER_STRUCT.size),
+                timeout=timeout,
+            )
+            (resp_header_len,) = _HEADER_STRUCT.unpack(len_bytes)
+            if resp_header_len > _MAX_HEADER_BYTES:
+                raise MLWorkerError(f"Worker header too large: {resp_header_len}")  # noqa: TRY301
+            resp_header_bytes = await asyncio.wait_for(
+                proc.stdout.readexactly(resp_header_len),
+                timeout=timeout,
+            )
+            resp_meta = json.loads(resp_header_bytes.decode("utf-8"))
+            if resp_meta.get("id") != req_id:
+                raise MLWorkerError(  # noqa: TRY301
+                    f"Protocol desync: expected reply id={req_id}, got {resp_meta.get('id')}"
+                )
+
+            resp_arrays: dict[str, npt.NDArray[Any]] = {}
+            for spec in resp_meta.get("arrays", []):
+                nbytes = int(spec["nbytes"])
+                raw = (
+                    await asyncio.wait_for(
+                        proc.stdout.readexactly(nbytes),
+                        timeout=timeout,
+                    )
+                    if nbytes
+                    else b""
+                )
+                arr: npt.NDArray[Any] = np.frombuffer(raw, dtype=np.dtype(spec["dtype"])).reshape(
+                    tuple(spec["shape"])
+                )
+                resp_arrays[spec["name"]] = arr.copy()
+        except asyncio.CancelledError:
+            # Cancellation leaves an unread reply in the pipe; kill the worker immediately
+            # so the next caller can never read this stale reply.
+            self._kill_proc_nowait(proc)
+            self._proc = None
+            raise
+        except BaseException as err:
+            stderr_tail = await self._terminate_and_get_stderr(proc)
+            self._proc = None
+            if isinstance(err, MLWorkerError):
+                raise
+            raise MLWorkerError(
+                f"ML worker {self._worker_module} failed during '{cmd}': {err}"
+                + (f" | stderr: {stderr_tail}" if stderr_tail else "")
+            ) from err
+
+        if not resp_meta.get("ok", False):
+            err_msg = resp_meta.get("error", "unknown worker error")
+            raise MLWorkerError(f"ML worker {self._worker_module} '{cmd}' error: {err_msg}")
+
+        return resp_meta.get("payload", {}), resp_arrays
+
+    def _kill_proc_nowait(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+        self._stderr_task = None
+        try:
+            loop = asyncio.get_running_loop()
+            reap_task = loop.create_task(self._reap_proc(proc))
+            self._reap_tasks.add(reap_task)
+            reap_task.add_done_callback(self._reap_tasks.discard)
+        except RuntimeError:
+            pass
+
+    async def _terminate_and_get_stderr(self, proc: asyncio.subprocess.Process) -> str:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+        await self._finish_stderr_task(timeout=0.5)
+        return " | ".join(list(self._stderr_ring)[-10:])
+
+    async def _finish_stderr_task(self, *, timeout: float) -> None:
+        """
+        Let the stderr drain reach EOF (the process is gone), then drop it.
+
+        ``asyncio.wait`` never raises the drained task's own ``CancelledError`` into the
+        caller, unlike awaiting a cancelled task, so a stop can't look like a cancellation.
+        """
+        task = self._stderr_task
+        self._stderr_task = None
+        if task is None:
+            return
+        _done, pending = await asyncio.wait({task}, timeout=timeout)
+        for leftover in pending:
+            leftover.cancel()
 
     @staticmethod
     async def _reap_proc(proc: asyncio.subprocess.Process) -> None:
@@ -321,7 +448,6 @@ def run_worker_loop(  # noqa: PLR0915
     Redirects Python's ``sys.stdout`` to ``sys.stderr`` so stray print statements
     from ML libraries never corrupt the binary protocol on file descriptor 1.
     """
-    # Duplicate raw fd 1 for binary protocol writes, then point fd 1 -> fd 2
     proto_fd = os.dup(1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
@@ -363,35 +489,42 @@ def run_worker_loop(  # noqa: PLR0915
             if header_len > _MAX_HEADER_BYTES:
                 break
             req_meta = json.loads(read_exact(header_len).decode("utf-8"))
+            req_id = req_meta.get("id")
             req_arrays = _decode_arrays(req_meta.get("arrays", []), read_exact)
 
             cmd = req_meta.get("cmd", "")
             if cmd == "shutdown":
-                header, _ = _encode_frame({"ok": True, "payload": {"status": "bye"}})
+                header, _ = _encode_frame({"id": req_id, "ok": True, "payload": {"status": "bye"}})
                 out_stream.write(header)
                 break
 
             handler = handlers.get(cmd)
             if handler is None:
-                header, _ = _encode_frame({"ok": False, "error": f"Unknown command: {cmd}"})
+                header, _ = _encode_frame(
+                    {"id": req_id, "ok": False, "error": f"Unknown command: {cmd}"}
+                )
                 out_stream.write(header)
                 continue
 
             try:
                 res = handler(req_meta.get("payload", {}), req_arrays)
+                resp_arrays: dict[str, npt.NDArray[Any]] | None = None
                 if res is None:
-                    resp_payload, resp_arrays = {}, None
+                    resp_payload: dict[str, Any] = {}
                 elif isinstance(res, tuple):
                     resp_payload, resp_arrays = res
                 else:
-                    resp_payload, resp_arrays = res, None
-                header, chunks = _encode_frame({"ok": True, "payload": resp_payload}, resp_arrays)
+                    resp_payload = res
+                header, chunks = _encode_frame(
+                    {"id": req_id, "ok": True, "payload": resp_payload},
+                    resp_arrays,
+                )
                 out_stream.write(header)
                 for chunk in chunks:
                     out_stream.write(chunk)
             except Exception as err:  # noqa: BLE001
                 header, _ = _encode_frame(
-                    {"ok": False, "error": f"{type(err).__name__}: {err}"}
+                    {"id": req_id, "ok": False, "error": f"{type(err).__name__}: {err}"}
                 )
                 out_stream.write(header)
     finally:

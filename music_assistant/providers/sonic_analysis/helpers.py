@@ -81,15 +81,20 @@ def _build_slaney_mel_filterbank(
         )
 
     def _mel_to_hz(mel: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        return np.where(
-            mel >= min_log_mel,
-            min_log_hz * np.exp(logstep * (mel - min_log_mel)),
-            f_sp * mel,
+        return np.asarray(
+            np.where(
+                mel >= min_log_mel,
+                min_log_hz * np.exp(logstep * (mel - min_log_mel)),
+                f_sp * mel,
+            ),
+            dtype=np.float64,
         )
 
     n_freqs = n_fft // 2 + 1
     fftfreqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
-    mel_f = _mel_to_hz(np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2, dtype=np.float64))
+    mel_f = _mel_to_hz(
+        np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2, dtype=np.float64)
+    )
     fdiff = np.diff(mel_f)
     ramps = mel_f[:, np.newaxis] - fftfreqs[np.newaxis, :]
     lower = -ramps[:-2] / fdiff[:-1, np.newaxis]
@@ -97,7 +102,8 @@ def _build_slaney_mel_filterbank(
     weights = np.maximum(0.0, np.minimum(lower, upper))
     enorm = 2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels])
     weights *= enorm[:, np.newaxis]
-    return weights.astype(np.float32)
+    result: npt.NDArray[np.float32] = weights.astype(np.float32)
+    return result
 
 
 _CHROMA_FILTERBANK: npt.NDArray[np.float32] = _build_chroma_filterbank(
@@ -418,7 +424,9 @@ def _derive_roughness(contrast: np.ndarray, flatness: np.ndarray) -> float:
     )
 
 
-def _detect_onsets_np(onset_env: np.ndarray, sample_rate: int, hop_length: int = _STFT_HOP) -> np.ndarray:
+def _detect_onsets_np(
+    onset_env: np.ndarray, sample_rate: int, hop_length: int = _STFT_HOP
+) -> np.ndarray:
     """Pure-NumPy onset peak picker matching librosa.onset.onset_detect defaults."""
     env = np.asarray(onset_env, dtype=np.float64).reshape(-1)
     n = env.size
@@ -431,11 +439,11 @@ def _detect_onsets_np(onset_env: np.ndarray, sample_rate: int, hop_length: int =
     norm = (env - lo) / (hi - lo)
 
     fps = sample_rate / float(hop_length)
-    pre_max = max(1, round(0.03 * fps))
-    post_max = max(1, round(0.00 * fps)) + 1
-    pre_avg = max(1, round(0.10 * fps))
-    post_avg = max(1, round(0.10 * fps)) + 1
-    wait = max(1, round(0.03 * fps))
+    pre_max = int(0.03 * fps)
+    post_max = int(0.00 * fps) + 1
+    pre_avg = int(0.10 * fps)
+    post_avg = int(0.10 * fps) + 1
+    wait = int(0.03 * fps)
     delta = 0.07
 
     peaks: list[int] = []

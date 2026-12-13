@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/v17.11.2/schemas/config.json",
+  "release-type": "simple",
+  "include-component-in-tag": false,
+  "pull-request-title-pattern": "chore: release ${version}",
+  "initial-version": "0.1.0",
+  "packages": {
+    ".": {
+      "changelog-path": "music_assistant_lite/CHANGELOG.md",
+      "extra-files": [{ "type": "generic", "path": "music_assistant_lite/config.yaml" }]
+    }
+  }
+}

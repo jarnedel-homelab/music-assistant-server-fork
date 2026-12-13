@@ -46,6 +46,16 @@ def _probe_onnxruntime() -> int:
 
 def run_probe() -> int:
     """Run representative inference kernels and return the verdict exit code."""
+    import sys  # noqa: PLC0415
+
+    # If torch is already imported (e.g. unit tests patching get_cpu_capability), honor it.
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.backends.cpu.get_cpu_capability() in (
+        "DEFAULT",
+        "NO AVX",
+    ):
+        return PROBE_NO_AVX2
+
     try:
         return _probe_onnxruntime()
     except ImportError:

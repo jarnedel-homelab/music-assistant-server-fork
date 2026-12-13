@@ -1,0 +1,43 @@
+# Home Assistant app manifest, the source of truth. On a release, CI copies it
+# (with CHANGELOG.md and DOCS.md) into jarnedel-homelab/ha-apps, the repository
+# HA reads.
+name: Music Assistant Lite
+version: "0.1.0" # x-release-please-version
+slug: music_assistant_lite
+description: Low-RAM Music Assistant Server with ONNX Runtime and short-lived ML workers.
+url: https://github.com/jarnedel-homelab/music-assistant-lite
+arch:
+  - amd64
+image: ghcr.io/jarnedel-homelab/music-assistant-lite
+init: false
+host_network: true
+audio: true
+hassio_api: true
+hassio_role: manager
+homeassistant_api: true
+auth_api: true
+ingress: true
+ingress_port: 8094
+panel_icon: mdi:music-box-multiple
+panel_title: Music Assistant Lite
+panel_admin: false
+uart: false
+apparmor: true
+tmpfs: true
+discovery:
+  - music_assistant
+  - mcp
+map:
+  - media:rw
+  - ssl:ro
+backup_exclude:
+  - cache.db
+  - collage_images/*
+  - .cache/*
+  - library.db.backup
+options:
+  log_level: info
+  safe_mode: false
+schema:
+  log_level: list(debug|info|warning|error)
+  safe_mode: bool

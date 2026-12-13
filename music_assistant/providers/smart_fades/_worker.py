@@ -57,10 +57,14 @@ class _SmartFadesOnnxState:
         intra_threads = max(1, int(payload.get("intra_threads", 2)))
         onnx_dir = cache_dir / "onnx"
         beat_this_onnx = onnx_dir / "beat_this_small0.onnx"
+        # Prefer the model pre-exported at image build time (no torch at runtime).
+        bundled_dir = os.environ.get("MA_ONNX_MODELS_DIR")
+        if bundled_dir and (Path(bundled_dir) / "beat_this_small0.onnx").is_file():
+            beat_this_onnx = Path(bundled_dir) / "beat_this_small0.onnx"
 
         if not beat_this_onnx.is_file():
             onnx_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(  # noqa: S603
+            proc = subprocess.Popen(  # noqa: S603
                 [
                     sys.executable,
                     "-m",
@@ -71,12 +75,21 @@ class _SmartFadesOnnxState:
                     "--checkpoint",
                     "small0",
                 ],
-                check=False,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
+            try:
+                stdout, stderr = proc.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                import signal  # noqa: PLC0415
+
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise RuntimeError("Beat This ONNX export timed out after 300s") from None
             if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[-1000:]
+                tail = (stderr or stdout or "").strip()[-1000:]
                 raise RuntimeError(f"Beat This ONNX export failed (rc={proc.returncode}): {tail}")
 
         self.beat_this = _make_session(beat_this_onnx, intra_threads)
@@ -141,7 +154,7 @@ class _SmartFadesOnnxState:
 
 def main() -> None:
     """Start the Smart Fades ONNX worker RPC loop."""
-    idle_timeout = float(os.environ.get("MA_ML_WORKER_IDLE_TIMEOUT", "300"))
+    idle_timeout = float(os.environ.get("MA_ML_WORKER_IDLE_TIMEOUT", "900"))
     state = _SmartFadesOnnxState()
     run_worker_loop(
         {

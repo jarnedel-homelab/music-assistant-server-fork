@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,7 @@ def export_firered_onnx(out_path: Path) -> None:
     model, _, _ = load_firered_torch_components("cpu")
     dummy = torch.randn(1, 250, 80, dtype=torch.float32)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".onnx.tmp")
+    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
     torch.onnx.export(
         model,
         (dummy,),
@@ -65,13 +66,13 @@ def export_skey_onnx(vqt_path: Path, chromanet_path: Path) -> None:
             return x.mean(dim=-1, keepdim=True)
 
     for blk in chromanet.convnext_blocks:
-        blk.norm = dyn_layer_norm
+        blk.norm = dyn_layer_norm  # type: ignore[assignment]
     for blk in chromanet.time_downsampling_blocks:
-        blk.norm = dyn_layer_norm
-    chromanet.global_average_pool = _MeanTimePool()
+        blk.norm = dyn_layer_norm  # type: ignore[assignment]
+    chromanet.global_average_pool = _MeanTimePool()  # type: ignore[assignment]
 
     chromanet_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_cn = chromanet_path.with_suffix(".onnx.tmp")
+    tmp_cn = chromanet_path.with_name(f"{chromanet_path.name}.{os.getpid()}.tmp")
     dummy_cn = torch.randn(1, 1, 84, 512, dtype=torch.float32)
     torch.onnx.export(
         chromanet,
@@ -86,7 +87,7 @@ def export_skey_onnx(vqt_path: Path, chromanet_path: Path) -> None:
     tmp_cn.replace(chromanet_path)
 
     vqt_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_vqt = vqt_path.with_suffix(".onnx.tmp")
+    tmp_vqt = vqt_path.with_name(f"{vqt_path.name}.{os.getpid()}.tmp")
     dummy_wav = torch.randn(1, 22050 * 5, dtype=torch.float32)
     torch.onnx.export(
         vqt,
@@ -122,7 +123,7 @@ def export_beat_this_onnx(out_path: Path, checkpoint: str = "small0") -> None:
     wrapper = _BeatThisWrapper(model)
     dummy = torch.randn(1, 1500, 128, dtype=torch.float32)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".onnx.tmp")
+    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
     torch.onnx.export(
         wrapper,
         (dummy,),
@@ -159,12 +160,13 @@ def export_clap_2023_onnx(out_path: Path, meta_path: Path) -> None:
             self.enc = enc
 
         def forward(self, audio: torch.Tensor) -> torch.Tensor:
-            return self.enc(audio)[0]
+            out: torch.Tensor = self.enc(audio)[0]
+            return out
 
     model = _ClapAudioOnly(audio_encoder)
     dummy = torch.randn(1, duration * sampling_rate, dtype=torch.float32)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".onnx.tmp")
+    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
     torch.onnx.export(
         model,
         (dummy,),

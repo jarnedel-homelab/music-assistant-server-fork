@@ -44,12 +44,19 @@ class _ClapOnnxState:
         onnx_dir = cache_dir / "onnx"
         onnx_path = onnx_dir / "clap_2023_audio.onnx"
         meta_path = onnx_dir / "clap_2023_meta.json"
+        # Prefer models pre-exported at image build time (no torch / checkpoint at runtime).
+        bundled_dir = os.environ.get("MA_ONNX_MODELS_DIR")
+        if bundled_dir:
+            bundled_onnx = Path(bundled_dir) / "clap_2023_audio.onnx"
+            bundled_meta = Path(bundled_dir) / "clap_2023_meta.json"
+            if bundled_onnx.is_file() and bundled_meta.is_file():
+                onnx_path, meta_path = bundled_onnx, bundled_meta
 
         if not (onnx_path.is_file() and meta_path.is_file()):
-            # One-shot conversion in an isolated child process so THIS worker
+            # One-shot conversion in an isolated child process group so THIS worker
             # never imports torch or holds the 690 MB PyTorch checkpoint in RAM.
             onnx_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(  # noqa: S603
+            proc = subprocess.Popen(  # noqa: S603
                 [
                     sys.executable,
                     "-m",
@@ -60,12 +67,21 @@ class _ClapOnnxState:
                     "--meta",
                     str(meta_path),
                 ],
-                check=False,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
+            try:
+                stdout, stderr = proc.communicate(timeout=600)
+            except subprocess.TimeoutExpired:
+                import signal  # noqa: PLC0415
+
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise RuntimeError("CLAP ONNX export timed out after 600s") from None
             if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[-1000:]
+                tail = (stderr or stdout or "").strip()[-1000:]
                 raise RuntimeError(f"CLAP ONNX export failed (rc={proc.returncode}): {tail}")
 
         meta = json.loads(meta_path.read_text())
@@ -126,16 +142,16 @@ class _ClapOnnxState:
 
         emb_norm = float(np.linalg.norm(embedding))
         unit_emb = embedding / emb_norm if emb_norm > 0.0 else embedding
-        similarity = (
-            self.logit_scale_exp * (self.text_embeddings_norm @ unit_emb)
-        ).astype(np.float32)
+        similarity = (self.logit_scale_exp * (self.text_embeddings_norm @ unit_emb)).astype(
+            np.float32
+        )
 
         return {}, {"embedding": embedding, "similarity": similarity}
 
 
 def main() -> None:
     """Start the Sonic Analysis ONNX worker RPC loop."""
-    idle_timeout = float(os.environ.get("MA_ML_WORKER_IDLE_TIMEOUT", "300"))
+    idle_timeout = float(os.environ.get("MA_ML_WORKER_IDLE_TIMEOUT", "900"))
     state = _ClapOnnxState()
     run_worker_loop(
         {

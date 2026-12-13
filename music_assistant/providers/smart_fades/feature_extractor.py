@@ -52,7 +52,7 @@ def _slaney_mel_fbanks(
     down = -slopes[:, :-2] / f_diff[:-1]
     up = slopes[:, 2:] / f_diff[1:]
     fb = np.maximum(0.0, np.minimum(down, up))
-    return fb.astype(np.float32)
+    return np.asarray(fb, dtype=np.float32)
 
 
 class AdvancedBeatFeatureExtractor:
@@ -95,16 +95,6 @@ class AdvancedBeatFeatureExtractor:
         self._inv_sqrt_nfft = np.float32(1.0 / math.sqrt(n_fft))
         self._mel_fbanks = _slaney_mel_fbanks(sample_rate, n_fft, n_mels, fmin, fmax)
         self._last_output_frame = -1
-
-    def _compute_log_mel(self, audio: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
-        """Compute log1p(1000 * mel) frames shaped (T, n_mels)."""
-        pad = self.n_fft // 2
-        padded = np.pad(audio, (pad, pad), mode="reflect")
-        frames = np.lib.stride_tricks.sliding_window_view(padded, self.n_fft)[:: self.hop_length]
-        spec = np.abs(np.fft.rfft(frames * self._window, axis=1)).astype(np.float32)
-        spec *= self._inv_sqrt_nfft
-        mel = spec @ self._mel_fbanks
-        return np.asarray(np.log1p(1000.0 * mel), dtype=np.float32)
 
     async def process_pcm(self, pcm: np.ndarray) -> np.ndarray:
         """Process a PCM chunk and return log-mel features shaped (T, n_mels)."""
@@ -188,3 +178,13 @@ class AdvancedBeatFeatureExtractor:
         self._total_samples = 0
         self._prev_samples = None
         self._last_output_frame = -1
+
+    def _compute_log_mel(self, audio: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+        """Compute log1p(1000 * mel) frames shaped (T, n_mels)."""
+        pad = self.n_fft // 2
+        padded = np.pad(audio, (pad, pad), mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, self.n_fft)[:: self.hop_length]
+        spec = np.abs(np.fft.rfft(frames * self._window, axis=1)).astype(np.float32)
+        spec *= self._inv_sqrt_nfft
+        mel = spec @ self._mel_fbanks
+        return np.asarray(np.log1p(1000.0 * mel), dtype=np.float32)
